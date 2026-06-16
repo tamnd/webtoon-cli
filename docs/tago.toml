@@ -1,0 +1,10 @@
+title       = "webtoon"
+baseURL     = "https://webtoon-cli.tamnd.com/"
+description = "Browse LINE Webtoon series and episodes"
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/webtoon-cli"
