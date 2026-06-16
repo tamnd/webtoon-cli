@@ -2,76 +2,90 @@ package webtoon
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes webtoon as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
+// domain.go exposes webtoon as a kit Domain: a driver that a multi-domain host
+// (ant) enables with a single blank import,
 //
 //	import _ "github.com/tamnd/webtoon-cli/webtoon"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// webtoon:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone webtoon binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
 // Domain is the webtoon driver. It carries no state; the per-run client is
 // built by the factory Register hands kit.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, hostnames, and identity.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
-		Scheme: "webtoon",
-		Hosts:  []string{Host},
+		Scheme:  "webtoon",
+		Aliases: []string{"wt"},
+		Hosts:   []string{Host, "www.webtoons.com"},
 		Identity: kit.Identity{
 			Binary: "webtoon",
 			Short:  "Browse LINE Webtoon series and episodes",
-			Long: `Browse LINE Webtoon series and episodes
+			Long: `webtoon turns webtoons.com into a fast, scriptable command line.
 
-webtoon reads public webtoon data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+Read genre rankings, search titles, inspect a series, and list episodes
+directly from the web without an API key. Output is structured JSONL.
+
+Quick start:
+  webtoon top                          top 20 series in romance genre
+  webtoon top --genre fantasy          top series in fantasy
+  webtoon search "tower of god"        search by title
+  webtoon series --id 1320             series detail (Lore Olympus)
+  webtoon episodes --id 1320           all episodes of series 1320`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/webtoon-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `webtoon page` and
-	// `ant get webtoon://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "top",
+		Group:   "list",
+		Summary: "List top-ranked series for a genre",
+	}, listTop)
 
-	// List op: members of a page, the home of `webtoon links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// webtoon://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "search",
+		Group:   "read",
+		Summary: "Search series by title keyword",
+		Args:    []kit.Arg{{Name: "query", Help: "title search terms", Variadic: true}},
+	}, searchSeries)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:     "series",
+		Group:    "read",
+		Single:   true,
+		Resolver: true,
+		URIType:  "series",
+		Summary:  "Fetch a series detail page",
+		Args:     []kit.Arg{{Name: "ref", Help: "webtoons.com URL or title_no"}},
+	}, getSeries)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "episodes",
+		Group:   "read",
+		Summary: "List episodes for a series",
+		Args:    []kit.Arg{{Name: "ref", Help: "webtoons.com URL or title_no"}},
+	}, listEpisodes)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the Client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,92 +96,177 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type topInput struct {
+	Genre  string  `kit:"flag" help:"genre slug (romance,fantasy,action,...)" default:"romance"`
+	Limit  int     `kit:"flag,inherit" help:"max results" default:"20"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type searchInput struct {
+	Query  []string `kit:"arg,variadic" help:"search terms"`
+	Limit  int      `kit:"flag,inherit" help:"max results" default:"20"`
+	Client *Client  `kit:"inject"`
+}
+
+type seriesInput struct {
+	Ref    string  `kit:"arg" help:"webtoons.com URL or title_no"`
+	Client *Client `kit:"inject"`
+}
+
+type episodesInput struct {
+	Ref   string  `kit:"arg" help:"webtoons.com URL or title_no"`
+	Page  int     `kit:"flag" help:"episode list page (1-based)" default:"1"`
+	Limit int     `kit:"flag,inherit" help:"max results" default:"20"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func listTop(ctx context.Context, in topInput, emit func(Series) error) error {
+	series, err := in.Client.ListTop(ctx, in.Genre, in.Limit)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, s := range series {
+		if err := emit(s); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full webtoon.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized webtoon reference: %q", input)
+func searchSeries(ctx context.Context, in searchInput, emit func(Series) error) error {
+	query := strings.Join(in.Query, " ")
+	if query == "" {
+		return errs.Usage("webtoon search: query required")
 	}
-	return "page", id, nil
+	series, err := in.Client.SearchSeries(ctx, query, in.Limit)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, s := range series {
+		if err := emit(s); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+func getSeries(ctx context.Context, in seriesInput, emit func(*Series) error) error {
+	genre, slug, titleNo := parseSeriesRef(in.Ref)
+	s, err := in.Client.GetSeries(ctx, genre, slug, titleNo)
+	if err != nil {
+		return mapErr(err)
+	}
+	return emit(s)
+}
+
+func listEpisodes(ctx context.Context, in episodesInput, emit func(Episode) error) error {
+	genre, slug, titleNo := parseSeriesRef(in.Ref)
+	if titleNo <= 0 {
+		return errs.Usage("webtoon episodes: expected a webtoons.com URL or numeric title_no, got %q", in.Ref)
+	}
+	episodes, err := in.Client.ListEpisodes(ctx, genre, slug, titleNo, in.Page)
+	if err != nil {
+		return mapErr(err)
+	}
+	n := 0
+	for _, ep := range episodes {
+		if in.Limit > 0 && n >= in.Limit {
+			break
+		}
+		if err := emit(ep); err != nil {
+			return err
+		}
+		n++
+	}
+	return nil
+}
+
+// --- Resolver ---
+
+// Classify turns any accepted input into the canonical (uriType, id).
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", "", errs.Usage("webtoon: empty input")
+	}
+
+	// webtoons.com URL
+	if strings.Contains(input, "webtoons.com") {
+		titleNo := titleNoFromURL(input)
+		if titleNo > 0 {
+			return "series", strconv.Itoa(titleNo), nil
+		}
+	}
+
+	// bare numeric id
+	if n, nerr := strconv.Atoi(strings.TrimSpace(input)); nerr == nil && n > 0 {
+		return "series", strconv.Itoa(n), nil
+	}
+
+	return "", "", errs.Usage("webtoon: unrecognized reference %q", input)
+}
+
+// Locate returns the canonical URL for a (uriType, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	if uriType != "series" {
 		return "", errs.Usage("webtoon has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	return fmt.Sprintf("%s/en/search?keyword=&title_no=%s", BaseURL, id), nil
 }
 
 // --- helpers ---
 
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+// parseSeriesRef extracts genre, slug, and titleNo from a webtoons.com URL
+// or a bare numeric ID.
+func parseSeriesRef(ref string) (genre, slug string, titleNo int) {
+	ref = strings.TrimSpace(ref)
+
+	// webtoons.com URL
+	if strings.Contains(ref, "webtoons.com") {
+		genre = genreFromURL(ref)
+		slug = slugFromURL(ref)
+		titleNo = titleNoFromURL(ref)
+		return
 	}
-	return strings.Trim(input, "/")
+
+	// plain URL path: /en/<genre>/<slug>/list?title_no=<n>
+	if strings.HasPrefix(ref, "/") || strings.Contains(ref, "/en/") {
+		if u, err := url.Parse("https://www.webtoons.com" + ref); err == nil {
+			genre = genreFromURL(u.String())
+			slug = slugFromURL(u.String())
+			titleNo = titleNoFromURL(u.String())
+			return
+		}
+	}
+
+	// bare numeric
+	if n, err := strconv.Atoi(ref); err == nil {
+		titleNo = n
+		return
+	}
+
+	return
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// mapErr converts library errors into kit error kinds.
 func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrNotFound) {
+		return errs.NotFound("%s", err.Error())
+	}
+	if errors.Is(err, ErrBlocked) {
+		return errs.RateLimited("%s", err.Error())
+	}
 	return err
 }
